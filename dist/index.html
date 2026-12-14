@@ -124,6 +124,10 @@
   .error-box { color: #8c1a2e; background: #fdebed; border-radius: .75rem; padding: .75rem 1rem; margin: .75rem 0 1rem; font-size: .92rem; }
   .full { width: 100%; }
   #reset { margin-top: .4rem; }
+  #sms-panel { margin: .85rem 0; }
+  #sms-panel summary { cursor: pointer; font-weight: 700; }
+  #sms-key { margin: .6rem 0; }
+  #sms-status:not(:empty) { margin: .6rem 0 0; }
   .reveal-card { text-align: center; }
   .reveal-card h2 { justify-content: center; margin-bottom: .75rem; }
   .pin-input {
@@ -184,7 +188,7 @@
       <input id="name" maxlength="80" required placeholder="Por ejemplo, Camila">
       <label for="phone">Número de WhatsApp</label>
       <input id="phone" type="tel" maxlength="35" required placeholder="+56 9 1234 5678" aria-describedby="phone-hint">
-      <p class="hint" id="phone-hint">Incluye código de país (para Chile basta escribir 9XXXXXXXX). Los teléfonos no se envían a ningún servidor.</p>
+      <p class="hint" id="phone-hint">Incluye código de país (para Chile basta escribir 9XXXXXXXX). El servidor recibe los números solo si el organizador solicita el envío por SMS.</p>
       <div class="actions">
         <button class="primary" type="submit">Agregar</button>
         <button class="secondary" type="button" id="contacts" hidden>Elegir de mis contactos</button>
@@ -201,6 +205,19 @@
     <p id="draw-error" class="error-box" role="alert" hidden></p>
     <p id="empty" class="hint">Agrega al menos dos personas para realizar el sorteo.</p>
     <ul id="participants"></ul>
+    <details id="sms-panel" hidden>
+      <summary>Enviar por SMS</summary>
+      <form id="sms-form" autocomplete="off">
+        <label for="sms-key" class="hint">Clave SMS del organizador</label>
+        <input id="sms-key" type="password" required maxlength="128" autocomplete="off">
+        <div class="actions">
+          <button id="sms-send" class="primary" type="submit">Enviar todos los pendientes por SMS</button>
+          <button id="sms-refresh" class="secondary" type="submit" hidden>Consultar estado</button>
+          <button id="sms-retry" class="secondary" type="submit" hidden>Reintentar SMS fallidos</button>
+        </div>
+        <p id="sms-status" class="hint" role="status"></p>
+      </form>
+    </details>
     <button id="draw" class="primary full" disabled>Sortear y crear sobres con PIN</button>
     <button id="reset" class="ghost full" hidden>Empezar otro sorteo (borrar todo)</button>
   </section>
@@ -254,6 +271,7 @@
 'use strict';
 
 const API_BASE = 'https://amigo-secreto-handresh.netlify.app/api/envelopes';
+const SMS_API = 'https://amigo-secreto-handresh.netlify.app/api/sms';
 const ORGANIZER_STORAGE_KEY = `amigo-secreto:organizer:${location.pathname}`;
 
 function normalizePhone(raw) {
@@ -276,6 +294,13 @@ const notice = document.querySelector('#notice');
 const drawButton = document.querySelector('#draw');
 const resetButton = document.querySelector('#reset');
 const deliveryStatus = document.querySelector('#delivery-status');
+const smsPanel = document.querySelector('#sms-panel');
+const smsForm = document.querySelector('#sms-form');
+const smsKey = document.querySelector('#sms-key');
+const smsSend = document.querySelector('#sms-send');
+const smsRefresh = document.querySelector('#sms-refresh');
+const smsRetry = document.querySelector('#sms-retry');
+const smsStatus = document.querySelector('#sms-status');
 const storageWarning = document.querySelector('#storage-warning');
 const drawError = document.querySelector('#draw-error');
 const installButton = document.querySelector('#install-app');
@@ -312,6 +337,16 @@ let editingPhone = null;
 let busy = false;
 let pickingContacts = false;
 let drawn = false;
+let smsEnabled = false;
+let smsBatchId = '';
+let smsQueueConfirmed = false;
+let smsBusy = false;
+let smsTimer;
+const smsStates = new Map();
+const smsLabels = {
+  pending: 'SMS en cola', sending: 'Enviando SMS…', sent: 'SMS enviado ✓',
+  failed: 'SMS fallido', unknown: 'SMS sin confirmar', expired: 'SMS vencido',
+};
 let deferredPrompt = null;
 
 // Estado en memoria del sobre que se está abriendo
@@ -331,7 +366,9 @@ function saveOrganizerState() {
   try {
     if (shareItems.some((item) => !item.sent)) {
       const envelopes = shareItems.map(({ name, phone, id, sent }) => ({ name, phone, id, sent }));
-      sessionStorage.setItem(ORGANIZER_STORAGE_KEY, JSON.stringify({ envelopes }));
+      sessionStorage.setItem(ORGANIZER_STORAGE_KEY, JSON.stringify({
+        envelopes, smsBatchId, smsQueueConfirmed, smsStates: [...smsStates],
+      }));
     } else if (participants.size) {
       sessionStorage.setItem(ORGANIZER_STORAGE_KEY, JSON.stringify({ draft: [...participants.values()] }));
     } else {
@@ -354,6 +391,17 @@ function restoreOrganizerState() {
       typeof item.sent === 'boolean') && state.envelopes.some((item) => !item.sent)) {
       shareItems = state.envelopes.map(makeShareItem);
       drawn = true;
+      if (typeof state.smsBatchId === 'string' && /^[0-9a-f-]{36}$/i.test(state.smsBatchId)) {
+        smsBatchId = state.smsBatchId;
+        smsQueueConfirmed = state.smsQueueConfirmed === true;
+        if (Array.isArray(state.smsStates)) {
+          for (const pair of state.smsStates) {
+            if (Array.isArray(pair) && typeof pair[0] === 'string' && Object.hasOwn(smsLabels, pair[1])) {
+              smsStates.set(pair[0], pair[1]);
+            }
+          }
+        }
+      }
     } else if (Array.isArray(state?.draft) && state.draft.every(validPerson)) {
       for (const { name, phone } of state.draft) addParticipant(name, phone);
     }
@@ -387,6 +435,70 @@ function updateSentSummary() {
       : 'Marca cada sobre después de enviarlo. La lista se guarda al recargar esta pestaña mientras queden envíos pendientes.');
 }
 
+function updateSmsPanel() {
+  smsPanel.hidden = !smsEnabled || !drawn;
+  smsSend.hidden = smsQueueConfirmed;
+  smsSend.disabled = smsBusy || !shareItems.some((item) => !item.sent);
+  smsRefresh.hidden = !smsBatchId;
+  smsRefresh.disabled = smsBusy;
+  smsRetry.hidden = ![...smsStates.values()].includes('failed');
+  smsRetry.disabled = smsBusy;
+}
+
+async function submitSms(action) {
+  if (smsBusy || !smsKey.value) return;
+  clearTimeout(smsTimer);
+  const targets = shareItems.filter((item) => !item.sent).map(({ id, phone }) => ({ id, phone }));
+  if (action === 'queue' && !targets.length) return;
+  smsBatchId ||= crypto.randomUUID();
+  const batchId = smsBatchId;
+  saveOrganizerState();
+  smsBusy = true;
+  updateSmsPanel();
+  try {
+    const response = await fetch(SMS_API, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${smsKey.value.trim()}` },
+      body: JSON.stringify({ action, batchId, ...(action === 'queue' ? { targets } : {}) }),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || 'No se pudo consultar la pasarela SMS.');
+    if (batchId !== smsBatchId) return;
+    const previous = JSON.stringify([...smsStates]);
+    smsQueueConfirmed = true;
+    smsStates.clear();
+    for (const { id, status } of result.messages) smsStates.set(id, status);
+    for (const item of shareItems) if (smsStates.get(item.id) === 'sent') item.sent = true;
+    saveOrganizerState();
+
+    const states = [...smsStates.values()];
+    const pending = states.filter((status) => status === 'pending' || status === 'sending').length;
+    const sent = states.filter((status) => status === 'sent').length;
+    const failed = states.filter((status) => status === 'failed').length;
+    const unknown = states.filter((status) => status === 'unknown').length;
+    const expired = states.filter((status) => status === 'expired').length;
+    smsStatus.textContent = `SMS enviados: ${sent}. Pendientes: ${pending}. Fallidos: ${failed}.`
+      + (unknown ? ` Sin confirmar: ${unknown}. Revisa el Android antes de reenviarlos.` : '')
+      + (expired ? ` Vencidos: ${expired}.` : '');
+    if (previous !== JSON.stringify([...smsStates])) render();
+    if (pending) smsTimer = setTimeout(() => submitSms('status'), 5000);
+  } catch (error) {
+    if (batchId === smsBatchId) smsStatus.textContent = error.message;
+  } finally {
+    if (batchId === smsBatchId) {
+      smsBusy = false;
+      updateSmsPanel();
+    }
+  }
+}
+
+smsForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  if (event.submitter === smsRetry) submitSms('retry');
+  else if (event.submitter === smsRefresh || smsQueueConfirmed) submitSms('status');
+  else submitSms('queue');
+});
+
 function render() {
   const size = shareItems.length || participants.size;
   count.textContent = `(${size})`;
@@ -396,6 +508,7 @@ function render() {
   drawButton.textContent = busy ? 'Creando sobres secretos…' : 'Sortear y crear sobres con PIN';
   resetButton.hidden = !drawn;
   resetButton.disabled = busy;
+  updateSmsPanel();
 
   for (const field of form.elements) {
     field.disabled = drawn || busy || pickingContacts;
@@ -426,11 +539,17 @@ function render() {
       markBtn.type = 'button';
       markBtn.className = 'secondary';
       const updateDelivery = () => {
-        stateEl.textContent = itemData.sent ? 'Marcado como enviado ✓' : 'Pendiente de enviar';
+        const smsState = smsStates.get(itemData.id);
+        const smsInProgress = smsState === 'pending' || smsState === 'sending';
+        stateEl.textContent = itemData.sent
+          ? (smsState === 'sent' ? smsLabels.sent : 'Marcado como enviado ✓')
+          : (smsLabels[smsState] || 'Pendiente de enviar');
         waLink.className = itemData.sent ? 'btn wa sent' : 'btn wa';
         waLink.textContent = itemData.sent ? 'Reenviar por WhatsApp' : 'Abrir WhatsApp';
         markBtn.textContent = itemData.sent ? 'Marcar pendiente' : 'Marcar como enviado';
         markBtn.setAttribute('aria-label', `${markBtn.textContent} el sobre de ${itemData.name}`);
+        markBtn.disabled = smsInProgress || smsState === 'sent';
+        waLink.hidden = smsInProgress;
       };
       updateDelivery();
       markBtn.addEventListener('click', () => {
@@ -655,6 +774,14 @@ drawButton.addEventListener('click', async () => {
 
 resetButton.addEventListener('click', () => {
   if (busy) return;
+  if (smsBatchId && !confirm('¿Empezar otro sorteo? Los SMS que estén en cola pueden seguir enviándose.')) return;
+  clearTimeout(smsTimer);
+  smsBatchId = '';
+  smsQueueConfirmed = false;
+  smsBusy = false;
+  smsStates.clear();
+  smsForm.reset();
+  smsStatus.textContent = '';
   participants.clear();
   shareItems = [];
   editingPhone = null;
@@ -933,5 +1060,12 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 restoreOrganizerState();
 render();
 checkEnvelopeHash();
+fetch(SMS_API, { cache: 'no-store' })
+  .then((response) => response.json())
+  .then(({ enabled }) => {
+    smsEnabled = enabled === true;
+    updateSmsPanel();
+  })
+  .catch(() => {});
 </script>
 </html>

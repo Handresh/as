@@ -17,6 +17,10 @@ Aplicación web instalable en celular (**PWA**) para organizar sorteos de Amigo 
 
 El archivo `netlify.toml` publica `dist/` y ejecuta `node scripts/generate-icons.mjs` para generar automáticamente los íconos PNG de la PWA (`192x192`, `512x512`, `maskable` y `180x180` para iOS).
 
+## Envío por SMS
+
+La [pasarela privada para Android](android-sms/README.md) permite enviar todos los sobres pendientes desde una SIM. La opción se habilita al configurar las claves del organizador y del dispositivo en Netlify.
+
 ## Cómo instalar la PWA en tu celular
 
 - **Android (Chrome)**: abre la URL de Netlify y toca **Instalar app** (o menú `⋮` → *Instalar aplicación*).

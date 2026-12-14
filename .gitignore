@@ -10,3 +10,4 @@
 /build.mjs
 /drizzle/
 node_modules/
+/.android-sms/
