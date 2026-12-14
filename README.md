@@ -11,6 +11,7 @@ Aplicación web instalable en celular (**PWA**) para organizar sorteos de Amigo 
 ## Privacidad y anonimato
 - **Cero servidor y cero base de datos**: el fragmento `#s=...` nunca se envía a ningún servidor ni queda en logs.
 - **Recuperación al recargar**. La app guarda el borrador y los sobres pendientes en el almacenamiento de sesión de la pestaña. Borra esa copia al marcar todos los sobres como enviados o al iniciar otro sorteo.
+- **Historial de sorteos**. El anfitrión puede reenviar los enlaces originales desde el mismo navegador y sitio. Los sobres vencen a los 14 días. El historial guarda nombres, números y enlaces en el navegador durante ese plazo. Los PIN y las asignaciones quedan fuera del historial.
 - **Sin límites de Meta**: no requiere tokens, plantillas ni ventana de 24 horas; funciona con cualquier contacto de WhatsApp y también sin conexión para crear el sorteo.
 
 ## Despliegue en Netlify

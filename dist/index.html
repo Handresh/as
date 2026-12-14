@@ -128,6 +128,12 @@
   #sms-panel summary { cursor: pointer; font-weight: 700; }
   #sms-key { margin: .6rem 0; }
   #sms-status:not(:empty) { margin: .6rem 0 0; }
+  #draw-history { margin-top: .95rem; }
+  #draw-history summary { cursor: pointer; font-weight: 700; }
+  #history-list details { padding: .75rem 0; border-top: 1px solid #dde0ec; }
+  #history-list ul { margin-top: .65rem; }
+  #history-list li { gap: .5rem; }
+  #history-storage-warning { margin: .6rem 0; }
   .reveal-card { text-align: center; }
   .reveal-card h2 { justify-content: center; margin-bottom: .75rem; }
   .pin-input {
@@ -219,7 +225,14 @@
       </form>
     </details>
     <button id="draw" class="primary full" disabled>Sortear y crear sobres con PIN</button>
-    <button id="reset" class="ghost full" hidden>Empezar otro sorteo (borrar todo)</button>
+    <button id="reset" class="ghost full" hidden>Empezar otro sorteo</button>
+    <details id="draw-history">
+      <summary>Historial de sorteos</summary>
+      <p class="hint">Se guarda en este navegador. Los sobres se pueden reenviar hasta que venzan, 14 días después del sorteo, o el participante los elimine.</p>
+      <p id="history-storage-warning" class="warn" role="status" hidden>No se pudo guardar o leer el historial en este navegador.</p>
+      <p id="history-empty" class="hint">Aún no hay sorteos guardados.</p>
+      <div id="history-list"></div>
+    </details>
   </section>
 </main>
 
@@ -273,6 +286,10 @@
 const API_BASE = 'https://amigo-secreto-handresh.netlify.app/api/envelopes';
 const SMS_API = 'https://amigo-secreto-handresh.netlify.app/api/sms';
 const ORGANIZER_STORAGE_KEY = `amigo-secreto:organizer:${location.pathname}`;
+const DRAW_HISTORY_PREFIX = `amigo-secreto:history:${location.pathname}:`;
+const ENVELOPE_TTL = 14 * 24 * 60 * 60 * 1000;
+const ENVELOPE_ID = /^[0-9A-Za-z-]{8,40}$/;
+const DRAW_DATE = new Intl.DateTimeFormat('es-CL', { dateStyle: 'medium', timeStyle: 'short' });
 
 function normalizePhone(raw) {
   let value = raw.trim().replace(/[\s().-]/g, '').replace(/^00/, '+');
@@ -294,6 +311,10 @@ const notice = document.querySelector('#notice');
 const drawButton = document.querySelector('#draw');
 const resetButton = document.querySelector('#reset');
 const deliveryStatus = document.querySelector('#delivery-status');
+const drawHistory = document.querySelector('#draw-history');
+const historyList = document.querySelector('#history-list');
+const historyEmpty = document.querySelector('#history-empty');
+const historyStorageWarning = document.querySelector('#history-storage-warning');
 const smsPanel = document.querySelector('#sms-panel');
 const smsForm = document.querySelector('#sms-form');
 const smsKey = document.querySelector('#sms-key');
@@ -337,6 +358,8 @@ let editingPhone = null;
 let busy = false;
 let pickingContacts = false;
 let drawn = false;
+let drawCreatedAt = null;
+let drawArchived = false;
 let smsEnabled = false;
 let smsBatchId = '';
 let smsQueueConfirmed = false;
@@ -355,19 +378,160 @@ let currentEnvelopeClaimed = false;
 let currentUnlockedPin = '';
 let revealVersion = 0;
 
+function whatsAppUrl(phone, message) {
+  return `https://wa.me/${phone.slice(1)}?text=${encodeURIComponent(message)}`;
+}
+
 function makeShareItem({ name, phone, id, sent = false }) {
   const shareUrl = `${location.origin}${location.pathname}#${id}`;
   const message = `¡Hola, ${name}! 🎁 Te invito a saber quién es tu amigo secreto:\n${shareUrl}`;
-  const waUrl = `https://wa.me/${phone.slice(1)}?text=${encodeURIComponent(message)}`;
-  return { name, phone, id, sent, waUrl };
+  return { name, phone, id, sent, shareUrl, waUrl: whatsAppUrl(phone, message) };
 }
+
+function validPerson(person) {
+  return typeof person?.name === 'string' && typeof person.phone === 'string' &&
+    normalizePhone(person.phone) === person.phone;
+}
+
+function archiveDraw() {
+  const key = DRAW_HISTORY_PREFIX + shareItems[0].id;
+  try {
+    if (!localStorage.getItem(key)) {
+      const savedAt = Date.now();
+      const envelopes = shareItems.map(({ name, phone, id, shareUrl }) => ({ name, phone, id, shareUrl }));
+      localStorage.setItem(key, JSON.stringify({
+        createdAt: drawCreatedAt,
+        savedAt,
+        expiresAt: (drawCreatedAt ?? savedAt) + ENVELOPE_TTL,
+        count: envelopes.length,
+        envelopes,
+      }));
+    }
+    drawArchived = true;
+    historyStorageWarning.hidden = true;
+  } catch {
+    drawHistory.open = true;
+    historyStorageWarning.hidden = false;
+  }
+}
+
+function rememberSmsLinks() {
+  const key = DRAW_HISTORY_PREFIX + shareItems[0].id;
+  try {
+    const record = JSON.parse(localStorage.getItem(key));
+    if (!record?.envelopes || record.expiresAt <= Date.now()) return;
+    const base = new URL('/', API_BASE).href;
+    let changed = false;
+    for (const envelope of record.envelopes) {
+      if (smsStates.get(envelope.id) !== 'sent') continue;
+      const link = `${base}#${envelope.id}`;
+      if (envelope.shareUrl === link) continue;
+      envelope.shareUrl = link;
+      changed = true;
+    }
+    if (changed) localStorage.setItem(key, JSON.stringify(record));
+  } catch {
+    historyStorageWarning.hidden = false;
+  }
+}
+
+function buildHistoryEntry(key, record) {
+  const entry = document.createElement('details');
+  const title = document.createElement('summary');
+  const date = Number.isFinite(record.createdAt)
+    ? DRAW_DATE.format(record.createdAt)
+    : 'Sorteo recuperado';
+  title.textContent = `${date} · ${record.count} participantes`;
+  entry.append(title);
+
+  if (record.expiresAt <= Date.now()) {
+    const expired = document.createElement('p');
+    expired.className = 'hint';
+    expired.textContent = 'Los sobres de este sorteo ya vencieron.';
+    entry.append(expired);
+  } else {
+    const list = document.createElement('ul');
+    for (const envelope of record.envelopes ?? []) {
+      if (!validPerson(envelope) || typeof envelope.shareUrl !== 'string' ||
+          typeof envelope.id !== 'string' || !ENVELOPE_ID.test(envelope.id)) continue;
+      const item = document.createElement('li');
+      const name = document.createElement('strong');
+      name.textContent = envelope.name;
+      const resend = document.createElement('a');
+      resend.className = 'btn wa';
+      resend.href = whatsAppUrl(envelope.phone,
+        `¡Hola, ${envelope.name}! Te reenvío el enlace de tu sobre de Amigo Secreto:\n${envelope.shareUrl}`);
+      resend.textContent = 'Reenviar por WhatsApp';
+      resend.setAttribute('aria-label', `Reenviar el sobre de ${envelope.name} por WhatsApp`);
+      resend.target = '_blank';
+      resend.rel = 'noopener noreferrer';
+      resend.addEventListener('click', (event) => {
+        if (record.expiresAt <= Date.now()) {
+          event.preventDefault();
+          renderHistory();
+        }
+      });
+      item.append(name, resend);
+      list.append(item);
+    }
+    entry.append(list);
+  }
+
+  const remove = document.createElement('button');
+  remove.type = 'button';
+  remove.className = 'ghost';
+  remove.textContent = 'Quitar del historial';
+  remove.addEventListener('click', () => {
+    if (!confirm('¿Quitar este sorteo del historial de este navegador? Los sobres ya compartidos seguirán disponibles hasta que venzan.')) return;
+    try {
+      localStorage.removeItem(key);
+      renderHistory();
+      drawHistory.querySelector('summary').focus();
+    } catch {
+      historyStorageWarning.hidden = false;
+    }
+  });
+  entry.append(remove);
+  return entry;
+}
+
+function renderHistory() {
+  try {
+    const keys = Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index))
+      .filter((key) => key?.startsWith(DRAW_HISTORY_PREFIX));
+    const entries = [];
+    for (const key of keys) {
+      const record = JSON.parse(localStorage.getItem(key));
+      if (!Number.isFinite(record?.savedAt) || !Number.isFinite(record.expiresAt) ||
+          !Number.isInteger(record.count)) continue;
+      if (record.expiresAt <= Date.now() && record.envelopes) {
+        delete record.envelopes;
+        localStorage.setItem(key, JSON.stringify(record));
+      }
+      entries.push({ key, record });
+    }
+    entries.sort((a, b) => b.record.savedAt - a.record.savedAt);
+    historyList.replaceChildren(...entries.map(({ key, record }) => buildHistoryEntry(key, record)));
+    historyEmpty.hidden = entries.length > 0;
+  } catch {
+    historyStorageWarning.hidden = false;
+  }
+}
+
+drawHistory.addEventListener('toggle', () => {
+  if (drawHistory.open) renderHistory();
+});
+
+window.addEventListener('storage', (event) => {
+  if (drawHistory.open && (event.key === null || event.key?.startsWith(DRAW_HISTORY_PREFIX))) renderHistory();
+});
 
 function saveOrganizerState() {
   try {
     if (shareItems.some((item) => !item.sent)) {
       const envelopes = shareItems.map(({ name, phone, id, sent }) => ({ name, phone, id, sent }));
       sessionStorage.setItem(ORGANIZER_STORAGE_KEY, JSON.stringify({
-        envelopes, smsBatchId, smsQueueConfirmed, smsStates: [...smsStates],
+        envelopes, drawCreatedAt, drawArchived, smsBatchId, smsQueueConfirmed, smsStates: [...smsStates],
       }));
     } else if (participants.size) {
       sessionStorage.setItem(ORGANIZER_STORAGE_KEY, JSON.stringify({ draft: [...participants.values()] }));
@@ -383,14 +547,13 @@ function saveOrganizerState() {
 function restoreOrganizerState() {
   try {
     const state = JSON.parse(sessionStorage.getItem(ORGANIZER_STORAGE_KEY));
-    const validPerson = (person) => typeof person?.name === 'string' &&
-      typeof person.phone === 'string' && normalizePhone(person.phone) === person.phone;
-
     if (Array.isArray(state?.envelopes) && state.envelopes.every((item) =>
-      validPerson(item) && typeof item.id === 'string' && /^[0-9A-Za-z-]{8,40}$/.test(item.id) &&
+      validPerson(item) && typeof item.id === 'string' && ENVELOPE_ID.test(item.id) &&
       typeof item.sent === 'boolean') && state.envelopes.some((item) => !item.sent)) {
       shareItems = state.envelopes.map(makeShareItem);
       drawn = true;
+      drawCreatedAt = Number.isFinite(state.drawCreatedAt) ? state.drawCreatedAt : null;
+      drawArchived = state.drawArchived === true;
       if (typeof state.smsBatchId === 'string' && /^[0-9a-f-]{36}$/i.test(state.smsBatchId)) {
         smsBatchId = state.smsBatchId;
         smsQueueConfirmed = state.smsQueueConfirmed === true;
@@ -469,6 +632,7 @@ async function submitSms(action) {
     smsStates.clear();
     for (const { id, status } of result.messages) smsStates.set(id, status);
     for (const item of shareItems) if (smsStates.get(item.id) === 'sent') item.sent = true;
+    rememberSmsLinks();
     saveOrganizerState();
 
     const states = [...smsStates.values()];
@@ -754,13 +918,16 @@ drawButton.addEventListener('click', async () => {
 
   try {
     const people = [...participants.values()];
-    // Solo enviamos los nombres al servidor; los teléfonos jamás salen de tu celular.
+    const createdAt = Date.now();
     const data = await envelopeApi('', { names: people.map((p) => p.name) });
     const generated = data.envelopes.map(({ index, id }) => makeShareItem({ ...people[index], id }));
 
     participants.clear();
     shareItems = generated;
     drawn = true;
+    drawCreatedAt = createdAt;
+    archiveDraw();
+    if (drawHistory.open) renderHistory();
     saveOrganizerState();
   } catch (error) {
     drawError.textContent = error.message || 'No se pudieron crear los sobres. Revisa tu conexión a internet.';
@@ -784,6 +951,8 @@ resetButton.addEventListener('click', () => {
   smsStatus.textContent = '';
   participants.clear();
   shareItems = [];
+  drawCreatedAt = null;
+  drawArchived = false;
   editingPhone = null;
   drawn = false;
   saveOrganizerState();
@@ -1058,6 +1227,12 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 }
 
 restoreOrganizerState();
+if (drawn && !drawArchived) {
+  archiveDraw();
+  if (smsStates.size) rememberSmsLinks();
+  saveOrganizerState();
+}
+renderHistory();
 render();
 checkEnvelopeHash();
 fetch(SMS_API, { cache: 'no-store' })
